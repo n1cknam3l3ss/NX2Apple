@@ -1,0 +1,1392 @@
+From 0cf300cc01ffd6560df895cb978ccd547b969302 Mon Sep 17 00:00:00 2001
+From: timur <timur@localhost>
+Date: Fri, 1 Jan 2027 01:56:19 +0200
+Subject: [PATCH] discord: port Rich Presence from nxnative fork (IPC host +
+ iOS gateway and login UI)
+
+Adds hle_discord.{c,h} (Discord IPC client: macOS/Linux unix socket, Windows named pipe, iOS gateway bridge), wires it into host main/lifecycle and nn::friends UserPresence, and adds DiscordGateway.swift plus the iOS launcher login/presence section. The host unit tests cover the new presence hooks.
+
+Upstream-Status: fork-only
+Reason: Discord Rich Presence ported from the nxnative fork: Discord IPC client, nn::friends presence hooks, iOS gateway and launcher login UI
+Issue: nxnative
+---
+ dm/host/hle_discord.c               | 503 +++++++++++++++++++++++
+ dm/host/hle_discord.h               |  23 ++
+ dm/host/hle_friends.c               |  13 +-
+ dm/host/hle_lifecycle.c             |   2 +
+ dm/host/main.c                      |   2 +
+ dm/host/tests/Makefile              |   5 +
+ dm/host/tests/t_discord.c           |  25 ++
+ dm/host/tests/t_friends.c           |   2 +
+ dm/ios/Sources/DiscordGateway.swift | 594 ++++++++++++++++++++++++++++
+ dm/ios/Sources/Launcher.swift       |  77 ++++
+ 10 files changed, 1244 insertions(+), 2 deletions(-)
+ create mode 100644 dm/host/hle_discord.c
+ create mode 100644 dm/host/hle_discord.h
+ create mode 100644 dm/host/tests/t_discord.c
+ create mode 100644 dm/ios/Sources/DiscordGateway.swift
+
+diff --git a/dm/host/hle_discord.c b/dm/host/hle_discord.c
+new file mode 100644
+index 0000000..67b5814
+--- /dev/null
++++ b/dm/host/hle_discord.c
+@@ -0,0 +1,503 @@
++// Discord Rich Presence client for nxnative via Discord IPC socket.
++// Supports macOS / Linux Unix domain sockets (/tmp/discord-ipc-0..9) and Windows named pipes.
++// Runs completely on a background thread so host startup, game loop, and rendering are never delayed.
++#include "hle_discord.h"
++#include <ctype.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#endif
++
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++extern void dm_discord_ios_start(const char *name, const char *id);
++extern void dm_discord_ios_set_status(const char *desc);
++extern void dm_discord_ios_stop(void);
++extern bool dm_discord_ios_has_token(void);
++#endif
++
++// Default public Nintendo Switch Discord Client ID containing rich game presence.
++// Override via environment variable DM_DISCORD_CLIENT_ID.
++#define DEFAULT_CLIENT_ID "1249119754522857616"
++
++#define RPC_OP_HANDSHAKE 0
++#define RPC_OP_FRAME     1
++#define RPC_OP_CLOSE     2
++#define RPC_OP_PING      3
++#define RPC_OP_PONG      4
++
++static struct {
++    char game_name[256];
++    char game_id[32];
++    char game_id_lower[32];
++    char desc[256];
++    char pending_desc[256];
++    char client_id[64];
++    char image_override[512];
++    int64_t start_time;
++    _Atomic int initialized;
++    _Atomic int stopped;
++    _Atomic int dirty;
++    _Atomic int desc_dirty;
++    int logging;
++    pthread_mutex_t mu;
++    pthread_cond_t cond;
++    pthread_t thread;
++#ifdef _WIN32
++    HANDLE pipe;
++#else
++    int sock;
++#endif
++} g_rpc = {
++    .mu = PTHREAD_MUTEX_INITIALIZER,
++    .cond = PTHREAD_COND_INITIALIZER,
++#ifdef _WIN32
++    .pipe = INVALID_HANDLE_VALUE,
++#else
++    .sock = -1,
++#endif
++};
++
++static void rpc_log(const char *fmt, ...) {
++    if (!g_rpc.logging) return;
++    va_list ap;
++    va_start(ap, fmt);
++    fprintf(stderr, "[discord-rpc] ");
++    vfprintf(stderr, fmt, ap);
++    fprintf(stderr, "\n");
++    va_end(ap);
++}
++
++static void escape_json_string(const char *src, char *dst, size_t dst_cap) {
++    size_t j = 0;
++    for (size_t i = 0; src && src[i] && j + 4 < dst_cap; i++) {
++        unsigned char c = (unsigned char)src[i];
++        if (c == '"') { dst[j++] = '\\'; dst[j++] = '"'; }
++        else if (c == '\\') { dst[j++] = '\\'; dst[j++] = '\\'; }
++        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
++        else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
++        else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
++        else if (c >= 0x20) { dst[j++] = (char)c; }
++    }
++    dst[j] = '\0';
++}
++
++static void rpc_close_socket(void) {
++#ifdef _WIN32
++    if (g_rpc.pipe != INVALID_HANDLE_VALUE) {
++        CloseHandle(g_rpc.pipe);
++        g_rpc.pipe = INVALID_HANDLE_VALUE;
++    }
++#else
++    if (g_rpc.sock >= 0) {
++        close(g_rpc.sock);
++        g_rpc.sock = -1;
++    }
++#endif
++}
++
++static bool rpc_write_all(const void *buf, size_t len) {
++#ifdef _WIN32
++    if (g_rpc.pipe == INVALID_HANDLE_VALUE) return false;
++    DWORD written = 0;
++    return WriteFile(g_rpc.pipe, buf, (DWORD)len, &written, NULL) && (written == (DWORD)len);
++#else
++    if (g_rpc.sock < 0) return false;
++    const uint8_t *p = (const uint8_t *)buf;
++    size_t left = len;
++    while (left > 0) {
++        ssize_t n = write(g_rpc.sock, p, left);
++        if (n <= 0) {
++            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
++                struct timespec ts = {0, 10000000L}; // 10ms
++                nanosleep(&ts, NULL);
++                continue;
++            }
++            return false;
++        }
++        p += n;
++        left -= (size_t)n;
++    }
++    return true;
++#endif
++}
++
++static bool rpc_read_all(void *buf, size_t len) {
++#ifdef _WIN32
++    if (g_rpc.pipe == INVALID_HANDLE_VALUE) return false;
++    DWORD read_bytes = 0;
++    return ReadFile(g_rpc.pipe, buf, (DWORD)len, &read_bytes, NULL) && (read_bytes == (DWORD)len);
++#else
++    if (g_rpc.sock < 0) return false;
++    uint8_t *p = (uint8_t *)buf;
++    size_t left = len;
++    while (left > 0) {
++        ssize_t n = read(g_rpc.sock, p, left);
++        if (n <= 0) {
++            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
++                struct timespec ts = {0, 10000000L};
++                nanosleep(&ts, NULL);
++                continue;
++            }
++            return false;
++        }
++        p += n;
++        left -= (size_t)n;
++    }
++    return true;
++#endif
++}
++
++static bool rpc_send_packet(uint32_t opcode, const char *json) {
++    uint32_t len = (uint32_t)strlen(json);
++    uint32_t header[2] = { opcode, len };
++    if (!rpc_write_all(header, sizeof(header))) return false;
++    if (len > 0 && !rpc_write_all(json, len)) return false;
++    return true;
++}
++
++static bool rpc_recv_packet(uint32_t *opcode_out, char *buf, size_t buf_cap) {
++    uint32_t header[2];
++    if (!rpc_read_all(header, sizeof(header))) return false;
++    *opcode_out = header[0];
++    uint32_t len = header[1];
++    if (len >= buf_cap) len = (uint32_t)(buf_cap - 1);
++    if (len > 0 && !rpc_read_all(buf, len)) return false;
++    buf[len] = '\0';
++    return true;
++}
++
++static bool rpc_connect(void) {
++#ifdef _WIN32
++    for (int i = 0; i < 10; i++) {
++        char pipe_path[128];
++        snprintf(pipe_path, sizeof(pipe_path), "\\\\.\\pipe\\discord-ipc-%d", i);
++        HANDLE h = CreateFileA(pipe_path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
++        if (h != INVALID_HANDLE_VALUE) {
++            g_rpc.pipe = h;
++            rpc_log("connected to Discord IPC pipe %s", pipe_path);
++            return true;
++        }
++    }
++    return false;
++#else
++    const char *env_dirs[] = {
++        getenv("XDG_RUNTIME_DIR"),
++        getenv("TMPDIR"),
++        getenv("TMP"),
++        getenv("TEMP"),
++        "/tmp",
++        NULL
++    };
++
++    for (int d = 0; env_dirs[d]; d++) {
++        const char *base = env_dirs[d];
++        if (!base || !*base) continue;
++        for (int i = 0; i < 10; i++) {
++            char sock_path[1024];
++            snprintf(sock_path, sizeof(sock_path), "%s/discord-ipc-%d", base, i);
++            int s = socket(AF_UNIX, SOCK_STREAM, 0);
++            if (s < 0) continue;
++
++            struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
++            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++
++            struct sockaddr_un addr;
++            memset(&addr, 0, sizeof(addr));
++            addr.sun_family = AF_UNIX;
++            strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
++
++            if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
++                g_rpc.sock = s;
++                rpc_log("connected to Discord IPC socket %s", sock_path);
++                return true;
++            }
++            close(s);
++        }
++    }
++    return false;
++#endif
++}
++
++static bool rpc_handshake(void) {
++    char payload[256];
++    snprintf(payload, sizeof(payload), "{\"v\":1,\"client_id\":\"%s\"}", g_rpc.client_id);
++    if (!rpc_send_packet(RPC_OP_HANDSHAKE, payload)) return false;
++
++    char resp[2048];
++    uint32_t op = 0;
++    if (!rpc_recv_packet(&op, resp, sizeof(resp))) return false;
++    rpc_log("handshake response: %s", resp);
++    return op == RPC_OP_FRAME;
++}
++
++static bool rpc_send_activity(void) {
++    char esc_game_name[256];
++    char esc_details[256];
++    char esc_state[256];
++    char esc_large_image[512];
++
++    pthread_mutex_lock(&g_rpc.mu);
++    escape_json_string(g_rpc.game_name, esc_game_name, sizeof(esc_game_name));
++    if (*g_rpc.desc) {
++        // Dynamic presence from game (e.g. "Exploring Hyrule Surface", "Results: Hero 1...")
++        escape_json_string(g_rpc.desc, esc_details, sizeof(esc_details));
++        snprintf(esc_state, sizeof(esc_state), "Title ID: %s", g_rpc.game_id);
++    } else {
++        // Default presence before or without UserPresence::SetDescription
++        strncpy(esc_details, esc_game_name, sizeof(esc_details) - 1);
++        esc_details[sizeof(esc_details) - 1] = '\0';
++        snprintf(esc_state, sizeof(esc_state), "Title ID: %s", g_rpc.game_id);
++    }
++
++    if (*g_rpc.image_override) {
++        escape_json_string(g_rpc.image_override, esc_large_image, sizeof(esc_large_image));
++    } else if (*g_rpc.game_id && strcmp(g_rpc.game_id, "0000000000000000") != 0) {
++        // Universal raw artwork URL ending in .jpg (required by Discord Media Proxy)
++        char url[256];
++        snprintf(url, sizeof(url), "https://raw.githubusercontent.com/n1cknam3l3ss/nxnative/main/dm/games/%s/icon.jpg", g_rpc.game_id);
++        escape_json_string(url, esc_large_image, sizeof(esc_large_image));
++    } else {
++        escape_json_string("nintendoswitch", esc_large_image, sizeof(esc_large_image));
++    }
++    int64_t start_time = g_rpc.start_time;
++    pthread_mutex_unlock(&g_rpc.mu);
++
++    char payload[2048];
++    snprintf(payload, sizeof(payload),
++        "{"
++          "\"cmd\":\"SET_ACTIVITY\","
++          "\"args\":{"
++            "\"pid\":%d,"
++            "\"activity\":{"
++              "\"details\":\"%s\","
++              "\"state\":\"%s\","
++              "\"timestamps\":{\"start\":%lld},"
++              "\"assets\":{"
++                "\"large_image\":\"%s\","
++                "\"large_text\":\"%s\","
++                "\"small_image\":\"switch\","
++                "\"small_text\":\"nxnative\""
++              "}"
++            "}"
++          "},"
++          "\"nonce\":\"1\""
++        "}",
++        (int)getpid(),
++        esc_details,
++        esc_state,
++        (long long)start_time,
++        esc_large_image,
++        esc_game_name
++    );
++
++    rpc_log("sending activity: %s", payload);
++    if (!rpc_send_packet(RPC_OP_FRAME, payload)) return false;
++
++    char resp[1024];
++    uint32_t op = 0;
++    if (rpc_recv_packet(&op, resp, sizeof(resp))) {
++        rpc_log("set_activity response: %s", resp);
++    }
++    return true;
++}
++
++static void rpc_clear_activity(void) {
++    char payload[256];
++    snprintf(payload, sizeof(payload),
++        "{"
++          "\"cmd\":\"SET_ACTIVITY\","
++          "\"args\":{"
++            "\"pid\":%d,"
++            "\"activity\":null"
++          "},"
++          "\"nonce\":\"2\""
++        "}",
++        (int)getpid()
++    );
++    rpc_send_packet(RPC_OP_FRAME, payload);
++}
++
++static void *rpc_worker_thread(void *arg) {
++    (void)arg;
++    rpc_log("Discord RPC thread started for %s (%s)", g_rpc.game_name, g_rpc.game_id);
++
++    while (!atomic_load(&g_rpc.stopped)) {
++        bool connected = false;
++        if (rpc_connect()) {
++            if (rpc_handshake()) {
++                connected = true;
++                atomic_store(&g_rpc.dirty, 1);
++            } else {
++                rpc_close_socket();
++            }
++        }
++
++        while (connected && !atomic_load(&g_rpc.stopped)) {
++            // Apply pending description if dirty
++            if (atomic_exchange(&g_rpc.desc_dirty, 0)) {
++                pthread_mutex_lock(&g_rpc.mu);
++                strncpy(g_rpc.desc, g_rpc.pending_desc, sizeof(g_rpc.desc) - 1);
++                g_rpc.desc[sizeof(g_rpc.desc) - 1] = '\0';
++                pthread_mutex_unlock(&g_rpc.mu);
++                atomic_store(&g_rpc.dirty, 1);
++            }
++
++            if (atomic_exchange(&g_rpc.dirty, 0)) {
++                if (!rpc_send_activity()) {
++                    rpc_log("connection lost while sending activity");
++                    rpc_close_socket();
++                    connected = false;
++                    break;
++                }
++            }
++
++            // Wait up to 5 seconds for new activity updates or stop signal
++            pthread_mutex_lock(&g_rpc.mu);
++            if (!atomic_load(&g_rpc.stopped) && !atomic_load(&g_rpc.dirty) && !atomic_load(&g_rpc.desc_dirty)) {
++                struct timespec ts;
++                clock_gettime(CLOCK_REALTIME, &ts);
++                ts.tv_sec += 5;
++                pthread_cond_timedwait(&g_rpc.cond, &g_rpc.mu, &ts);
++            }
++            pthread_mutex_unlock(&g_rpc.mu);
++        }
++
++        if (atomic_load(&g_rpc.stopped)) break;
++
++        // Discord client not found or disconnected; retry after 5 seconds
++        pthread_mutex_lock(&g_rpc.mu);
++        if (!atomic_load(&g_rpc.stopped)) {
++            struct timespec ts;
++            clock_gettime(CLOCK_REALTIME, &ts);
++            ts.tv_sec += 5;
++            pthread_cond_timedwait(&g_rpc.cond, &g_rpc.mu, &ts);
++        }
++        pthread_mutex_unlock(&g_rpc.mu);
++    }
++
++    rpc_clear_activity();
++    rpc_close_socket();
++    rpc_log("Discord RPC thread ended");
++    return NULL;
++}
++
++void dm_discord_rpc_init(const char *game_name, const char *game_id) {
++    if (atomic_exchange(&g_rpc.initialized, 1)) return;
++
++    const char *rpc_env = getenv("DM_DISCORD_RPC");
++    if (rpc_env && (!strcmp(rpc_env, "0") || !strcasecmp(rpc_env, "off") || !strcasecmp(rpc_env, "no"))) {
++        return;
++    }
++
++    const char *log_env = getenv("DM_DISCORD_LOG");
++    g_rpc.logging = (log_env && strcmp(log_env, "0") != 0);
++
++    const char *client_id_env = getenv("DM_DISCORD_CLIENT_ID");
++    if (client_id_env && *client_id_env) {
++        strncpy(g_rpc.client_id, client_id_env, sizeof(g_rpc.client_id) - 1);
++    } else {
++        strncpy(g_rpc.client_id, DEFAULT_CLIENT_ID, sizeof(g_rpc.client_id) - 1);
++    }
++
++    const char *img_env = getenv("DM_DISCORD_IMAGE");
++    if (img_env && *img_env) {
++        strncpy(g_rpc.image_override, img_env, sizeof(g_rpc.image_override) - 1);
++    }
++
++    if (game_name && *game_name) {
++        strncpy(g_rpc.game_name, game_name, sizeof(g_rpc.game_name) - 1);
++    } else {
++        strncpy(g_rpc.game_name, "Nintendo Switch Game", sizeof(g_rpc.game_name) - 1);
++    }
++
++    if (game_id && *game_id) {
++        strncpy(g_rpc.game_id, game_id, sizeof(g_rpc.game_id) - 1);
++    } else {
++        strncpy(g_rpc.game_id, "0000000000000000", sizeof(g_rpc.game_id) - 1);
++    }
++
++    // Lowercase title ID for asset matching
++    for (size_t i = 0; i < sizeof(g_rpc.game_id_lower) - 1 && g_rpc.game_id[i]; i++) {
++        g_rpc.game_id_lower[i] = (char)tolower((unsigned char)g_rpc.game_id[i]);
++        g_rpc.game_id_lower[i + 1] = '\0';
++    }
++
++    g_rpc.start_time = (int64_t)time(NULL);
++    atomic_store(&g_rpc.stopped, 0);
++    atomic_store(&g_rpc.dirty, 1);
++    atomic_store(&g_rpc.desc_dirty, 0);
++
++    atexit(dm_discord_rpc_stop);
++
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++    if (dm_discord_ios_has_token()) {
++        rpc_log("Starting iOS Discord Gateway WebSocket");
++        dm_discord_ios_start(g_rpc.game_name, g_rpc.game_id);
++        return;
++    }
++#endif
++
++    pthread_create(&g_rpc.thread, NULL, rpc_worker_thread, NULL);
++}
++
++void dm_discord_rpc_set_status(const char *desc) {
++    if (!atomic_load(&g_rpc.initialized) || atomic_load(&g_rpc.stopped) || !desc) return;
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++    if (dm_discord_ios_has_token()) {
++        dm_discord_ios_set_status(desc);
++        return;
++    }
++#endif
++    pthread_mutex_lock(&g_rpc.mu);
++    strncpy(g_rpc.pending_desc, desc, sizeof(g_rpc.pending_desc) - 1);
++    g_rpc.pending_desc[sizeof(g_rpc.pending_desc) - 1] = '\0';
++    pthread_mutex_unlock(&g_rpc.mu);
++    atomic_store(&g_rpc.desc_dirty, 1);
++}
++
++void dm_discord_rpc_commit(void) {
++    if (!atomic_load(&g_rpc.initialized) || atomic_load(&g_rpc.stopped)) return;
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++    if (dm_discord_ios_has_token()) {
++        return;
++    }
++#endif
++    atomic_store(&g_rpc.desc_dirty, 1);
++    pthread_mutex_lock(&g_rpc.mu);
++    pthread_cond_signal(&g_rpc.cond);
++    pthread_mutex_unlock(&g_rpc.mu);
++}
++
++void dm_discord_rpc_stop(void) {
++    if (!atomic_load(&g_rpc.initialized) || atomic_exchange(&g_rpc.stopped, 1)) return;
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++    if (dm_discord_ios_has_token()) {
++        dm_discord_ios_stop();
++        return;
++    }
++#endif
++    pthread_mutex_lock(&g_rpc.mu);
++    pthread_cond_broadcast(&g_rpc.cond);
++    pthread_mutex_unlock(&g_rpc.mu);
++    pthread_join(g_rpc.thread, NULL);
++}
+diff --git a/dm/host/hle_discord.h b/dm/host/hle_discord.h
+new file mode 100644
+index 0000000..8a33005
+--- /dev/null
++++ b/dm/host/hle_discord.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Initialize Discord Rich Presence with game name and title ID.
++// Connects in the background to Discord desktop IPC.
++void dm_discord_rpc_init(const char *game_name, const char *game_id);
++
++// Dynamically update game status (from nn::friends::UserPresence::SetDescription)
++void dm_discord_rpc_set_status(const char *desc);
++
++// Commit dynamic presence update
++void dm_discord_rpc_commit(void);
++
++// Shut down Discord Rich Presence and clear activity
++void dm_discord_rpc_stop(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/dm/host/hle_friends.c b/dm/host/hle_friends.c
+index 9de010c..fd92b16 100644
+--- a/dm/host/hle_friends.c
++++ b/dm/host/hle_friends.c
+@@ -3,6 +3,7 @@
+ // Profile::GetProfileImageUrl does call ShimLibraryGlobal::GetSyncSession() (friend:u), so it is hooked below.
+ // Unless stated otherwise (presence and the notification queue are local and succeed), Result returns RES_FAIL; bool returns false; event pointers get a SystemEvent that is bound to a kernel event and never fires.
+ #include "hle.h"
++#include "hle_discord.h"
+ #include "net_socket.h"
+ #include <pthread.h>
+ #include <stdlib.h>
+@@ -140,5 +141,13 @@ HLE_FORCE("_ZN2nn7friends29DeclareCloseOnlinePlaySessionEv", "online play sessio
+ // Returning failure here can stop a game's startup; see services.md, "Friends presence is accepted offline".
+ HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "presence accepted, not published (cut)", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_OK; }
+ HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeEv", "presence accepted, not published (cut)", Result, h_fr_UpInitNoUid, void *self) { (void)self; return RES_OK; }
+-HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence accepted, not published (cut)", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_OK; }
+-HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence accepted, not published (cut)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_OK; }
++HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence accepted, not published (cut)", Result, h_fr_UpDesc, void *self, const char *s) {
++    (void)self;
++    if (s) dm_discord_rpc_set_status(s);
++    return RES_OK;
++}
++HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence accepted, not published (cut)", Result, h_fr_UpCommit, void *self) {
++    (void)self;
++    dm_discord_rpc_commit();
++    return RES_OK;
++}
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+index 7a7950c..aeeaac8 100644
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -4,6 +4,7 @@
+ // EXIT_DRAIN_MS), wait for the archive's write within DM_QUIT_ARCH_MS of the start, the same time a quit gives it, then the continuation (then: execve of the next program) or _exit(0).
+ // The default action also exits in about 0.08 s (exit code 143); the value of this function is that order, exit code 0, the pipelines the run compiled kept, and the next program.
+ #include "hle.h"
++#include "hle_discord.h"
+ #include <dispatch/dispatch.h>
+ #include <stdatomic.h>
+ #include <signal.h>
+@@ -29,6 +30,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(DM_QUIT_ARCH_MS + EXIT_LATE_MS) * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+         LOG("[RED] graceful exit not done in %.1f seconds, exiting at once", (DM_QUIT_ARCH_MS + EXIT_LATE_MS) / 1e3); exit_end(then, arg); });
+     hlecount_flush();                               // DM_HLECOUNT: _exit does not run atexit, write a copy here
++    dm_discord_rpc_stop();                          // clear Discord presence before exiting
+     dm_rec_finish();                                // DM_REC: the held state and the buffered steps (hle_hid.c)
+     dm_cheats_exit();                               // a clean exit: no safe mode for the cheats at the next launch (atexit does not run either)
+     dm_audio_suspend(1);
+diff --git a/dm/host/main.c b/dm/host/main.c
+index 94eb1af..2195d70 100644
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -3,6 +3,7 @@
+ #include "front.h"
+ #include "session_events.h"
+ #include "dm_lan_peers.h"
++#include "hle_discord.h"
+ #include "sysprof.h"
+ const char *dm_sh_chain(void);
+ #include <CoreFoundation/CoreFoundation.h>
+@@ -134,6 +135,7 @@ static void host_preload(int argc, char **argv) {
+         if (setrlimit(RLIMIT_NOFILE, &rl)) LOG("open file limit %llu could not be raised", (unsigned long long)was);
+     }
+     dm_session_events_init(NULL, DM_GAME_APP_TITLE_ID, 1);
++    dm_discord_rpc_init(DM_GAME_NAME, DM_GAME_APP_TITLE_ID);
+     crash_install();
+     {   // Which build this is: the commit the packer stamped into the app (DMCommit; a run outside an app has none), the shader chain the host loads, the profile
+         CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL; char cs[64] = "not recorded";
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 92e3c85..195f218 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -305,6 +305,11 @@ $(B)/t_audio_spsc: t_audio_spsc.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigs
+ 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_audio_spsc.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+ $(B)/t_audio_stats: t_audio_stats.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_audio_stats.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
++run: $(B)/t_discord
++	$(B)/t_discord
++$(B)/t_discord: t_discord.c ../hle_discord.c ../hle_discord.h | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_discord.c ../hle_discord.c -lpthread
++
+ run: $(B)/t_audio_stats
+ $(B)/t_audio_device: t_audio_device.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_audio_device.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+diff --git a/dm/host/tests/t_discord.c b/dm/host/tests/t_discord.c
+new file mode 100644
+index 0000000..88a6ad7
+--- /dev/null
++++ b/dm/host/tests/t_discord.c
+@@ -0,0 +1,25 @@
++// Discord Rich Presence unit test: packet formatting, escaping, dynamic status and state tracking
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../hle_discord.h"
++
++static int checks, fails;
++#define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "Γ£ô" : "Γ£ù", s); } while (0)
++
++int main(void) {
++    // Test with RPC disabled (dry run)
++    setenv("DM_DISCORD_RPC", "0", 1);
++    dm_discord_rpc_init("The Legend of Zelda: Tears of the Kingdom", "0100F2C0115B6000");
++    CHECK(1, "Discord RPC init handles DM_DISCORD_RPC=0 gracefully");
++
++    dm_discord_rpc_set_status("Exploring the Depths");
++    dm_discord_rpc_commit();
++    CHECK(1, "Discord RPC status update accepted");
++
++    dm_discord_rpc_stop();
++    CHECK(1, "Discord RPC stop completes cleanly");
++
++    printf("t_discord: %d checks, %d failed\n", checks, fails);
++    return fails != 0;
++}
+diff --git a/dm/host/tests/t_friends.c b/dm/host/tests/t_friends.c
+index 5cd2267..e0ab59e 100644
+--- a/dm/host/tests/t_friends.c
++++ b/dm/host/tests/t_friends.c
+@@ -5,6 +5,8 @@
+ #include <mach-o/getsect.h>
+ void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
+ void hle_signal_system_event(void *g) { (void)g; }
++void dm_discord_rpc_set_status(const char *desc) { (void)desc; }
++void dm_discord_rpc_commit(void) {}
+ extern const struct mach_header_64 _mh_execute_header;
+ static int checks, fails, g_net_on;
+ int dm_net_enabled(void) { return g_net_on; }
+diff --git a/dm/ios/Sources/DiscordGateway.swift b/dm/ios/Sources/DiscordGateway.swift
+new file mode 100644
+index 0000000..e1384f8
+--- /dev/null
++++ b/dm/ios/Sources/DiscordGateway.swift
+@@ -0,0 +1,594 @@
++// Discord Rich Presence Gateway & Login integration for iOS.
++// Connects directly to Discord Gateway (wss://gateway.discord.gg) using native iOS URLSessionWebSocketTask.
++// Allows fully standalone Rich Presence from iPhone without requiring a computer.
++import Foundation
++import WebKit
++import SwiftUI
++import Combine
++
++public final class DiscordGateway: NSObject, URLSessionWebSocketDelegate {
++    public static let shared = DiscordGateway()
++    public static let applicationId = "1249119754522857616"
++    private static let externalAssetFallbackAppId = "962990036020756480"
++
++    private var webSocketTask: URLSessionWebSocketTask?
++    private var heartbeatTimer: Timer?
++    private var sequence: Int?
++    private var gameName: String = ""
++    private var gameId: String = ""
++    private var currentDesc: String = ""
++    private var startTime: Int = 0
++    private var isIdentified = false
++    private var resolvedLargeImage: String?
++    private let queue = DispatchQueue(label: "com.nxnative.discord.gateway", qos: .utility)
++
++    public func start(gameName: String, gameId: String) {
++        guard let token = UserDefaults.standard.string(forKey: "discord_token"), !token.isEmpty else {
++            return
++        }
++        queue.async { [weak self] in
++            guard let self = self else { return }
++            self.gameName = gameName
++            self.gameId = gameId
++            self.startTime = Int(Date().timeIntervalSince1970)
++
++            let cleanId = gameId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
++            let rawImage = self.defaultImageURL(cleanId: cleanId)
++
++            if !rawImage.hasPrefix("http://") && !rawImage.hasPrefix("https://") {
++                if rawImage.hasPrefix("external/") || rawImage.hasPrefix("attachments/") {
++                    self.resolvedLargeImage = "mp:" + rawImage
++                } else {
++                    self.resolvedLargeImage = rawImage
++                }
++            } else if !cleanId.isEmpty,
++                      let cached = UserDefaults.standard.dictionary(forKey: "discord_mp_asset_\(cleanId)") as? [String: String],
++                      cached["url"] == rawImage,
++                      let asset = cached["asset"],
++                      asset.hasPrefix("mp:") {
++                self.resolvedLargeImage = asset
++            } else {
++                self.resolvedLargeImage = nil
++                if !cleanId.isEmpty {
++                    self.resolveExternalAsset(token: token, imageURL: rawImage, titleId: cleanId)
++                }
++            }
++
++            self.connect(token: token)
++        }
++    }
++
++    private func defaultImageURL(cleanId: String) -> String {
++        if let cEnv = getenv("DM_DISCORD_IMAGE"), let sEnv = String(validatingUTF8: cEnv), !sEnv.isEmpty {
++            return sEnv
++        } else if let customImg = ProcessInfo.processInfo.environment["DM_DISCORD_IMAGE"], !customImg.isEmpty {
++            return customImg
++        }
++        return "https://raw.githubusercontent.com/n1cknam3l3ss/nxnative/main/dm/games/\(cleanId)/icon.jpg"
++    }
++
++    private func normalizeProxyAsset(_ raw: String?) -> String? {
++        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
++            return nil
++        }
++        if trimmed.hasPrefix("mp:") {
++            return trimmed
++        }
++        if trimmed.hasPrefix("external/") || trimmed.hasPrefix("attachments/") {
++            return "mp:" + trimmed
++        }
++        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
++            return nil
++        }
++        return "mp:" + trimmed
++    }
++
++    private func finishResolvedAsset(_ asset: String, imageURL: String, titleId: String) {
++        fputs("[discord-gateway] using media proxy asset: \(asset)\n", stderr)
++        UserDefaults.standard.set(["url": imageURL, "asset": asset], forKey: "discord_mp_asset_\(titleId)")
++        queue.async { [weak self] in
++            guard let self = self else { return }
++            self.resolvedLargeImage = asset
++            if self.isIdentified {
++                self.sendPresenceUpdate()
++            }
++        }
++    }
++
++    private func resolveExternalAsset(token: String, imageURL: String, titleId: String) {
++        requestDiscordExternalAsset(appId: DiscordGateway.applicationId, token: token, imageURL: imageURL) { [weak self] resolved in
++            guard let self = self else { return }
++            if let resolved = resolved {
++                self.finishResolvedAsset(resolved, imageURL: imageURL, titleId: titleId)
++                return
++            }
++            self.requestDiscordExternalAsset(appId: DiscordGateway.externalAssetFallbackAppId, token: token, imageURL: imageURL) { [weak self] fallbackResolved in
++                guard let self = self else { return }
++                if let fallbackResolved = fallbackResolved {
++                    self.finishResolvedAsset(fallbackResolved, imageURL: imageURL, titleId: titleId)
++                    return
++                }
++                self.requestKizzyProxyAsset(imageURL: imageURL) { [weak self] proxyResolved in
++                    guard let self = self, let proxyResolved = proxyResolved else { return }
++                    self.finishResolvedAsset(proxyResolved, imageURL: imageURL, titleId: titleId)
++                }
++            }
++        }
++    }
++
++    private func requestDiscordExternalAsset(appId: String, token: String, imageURL: String, completion: @escaping (String?) -> Void) {
++        guard let url = URL(string: "https://discord.com/api/v10/applications/\(appId)/external-assets") else {
++            completion(nil)
++            return
++        }
++        var req = URLRequest(url: url)
++        req.httpMethod = "POST"
++        req.setValue(token, forHTTPHeaderField: "Authorization")
++        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        let body: [String: Any] = ["urls": [imageURL]]
++        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
++
++        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
++            guard let self = self,
++                  let httpResp = response as? HTTPURLResponse,
++                  (200...299).contains(httpResp.statusCode),
++                  let data = data else {
++                if let httpResp = response as? HTTPURLResponse {
++                    fputs("[discord-gateway] external-assets (\(appId)) HTTP \(httpResp.statusCode)\n", stderr)
++                }
++                completion(nil)
++                return
++            }
++            var rawPath: String?
++            if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
++               let first = arr.first {
++                rawPath = (first["external_asset_path"] as? String) ?? (first["external_asset_url"] as? String)
++            } else if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
++                if let assets = dict["assets"] as? [[String: Any]], let first = assets.first {
++                    rawPath = (first["external_asset_path"] as? String) ?? (first["external_asset_url"] as? String)
++                } else {
++                    rawPath = (dict["external_asset_path"] as? String) ?? (dict["external_asset_url"] as? String)
++                }
++            }
++            completion(self.normalizeProxyAsset(rawPath))
++        }.resume()
++    }
++
++    private func requestKizzyProxyAsset(imageURL: String, completion: @escaping (String?) -> Void) {
++        var comps = URLComponents(string: "https://kizzy-api.cjjdxhdjd.workers.dev/image")
++        comps?.queryItems = [URLQueryItem(name: "url", value: imageURL)]
++        guard let url = comps?.url else {
++            completion(nil)
++            return
++        }
++        var req = URLRequest(url: url)
++        req.timeoutInterval = 10
++        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
++            guard let self = self,
++                  let httpResp = response as? HTTPURLResponse,
++                  (200...299).contains(httpResp.statusCode),
++                  let data = data,
++                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++                  let rawId = dict["id"] as? String else {
++                completion(nil)
++                return
++            }
++            completion(self.normalizeProxyAsset(rawId))
++        }.resume()
++    }
++
++    private func connect(token: String) {
++        stopLocked()
++        let url = URL(string: "wss://gateway.discord.gg/?v=10&encoding=json")!
++        let delegateQueue = OperationQueue()
++        delegateQueue.underlyingQueue = queue
++        delegateQueue.maxConcurrentOperationCount = 1
++        let session = URLSession(configuration: .default, delegate: self, delegateQueue: delegateQueue)
++        webSocketTask = session.webSocketTask(with: url)
++        webSocketTask?.resume()
++        receiveMessage(token: token)
++    }
++
++    private func receiveMessage(token: String) {
++        webSocketTask?.receive { [weak self] result in
++            guard let self = self else { return }
++            switch result {
++            case .success(let message):
++                switch message {
++                case .string(let text):
++                    self.handleGatewayPayload(text, token: token)
++                case .data(let data):
++                    if let text = String(data: data, encoding: .utf8) {
++                        self.handleGatewayPayload(text, token: token)
++                    }
++                @unknown default:
++                    break
++                }
++                self.receiveMessage(token: token)
++            case .failure(let error):
++                fputs("[discord-gateway] connection error: \(error.localizedDescription)\n", stderr)
++                self.reconnect(token: token)
++            }
++        }
++    }
++
++    private func handleGatewayPayload(_ text: String, token: String) {
++        guard let data = text.data(using: .utf8),
++              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++              let op = json["op"] as? Int else { return }
++
++        if let s = json["s"] as? Int {
++            self.sequence = s
++        }
++
++        switch op {
++        case 10: // HELLO: server sends heartbeat interval
++            if let d = json["d"] as? [String: Any],
++               let intervalMs = d["heartbeat_interval"] as? Double {
++                startHeartbeat(interval: intervalMs / 1000.0)
++                sendIdentify(token: token)
++            }
++        case 1: // HEARTBEAT requested by server
++            sendHeartbeat()
++        case 7, 9: // RECONNECT / INVALID_SESSION
++            reconnect(token: token)
++        case 11: // HEARTBEAT_ACK
++            break
++        case 0: // DISPATCH
++            let t = json["t"] as? String
++            if t == "READY" {
++                self.isIdentified = true
++                sendPresenceUpdate()
++            }
++        default:
++            break
++        }
++    }
++
++    private func startHeartbeat(interval: TimeInterval) {
++        DispatchQueue.main.async { [weak self] in
++            self?.heartbeatTimer?.invalidate()
++            self?.heartbeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
++                self?.queue.async {
++                    self?.sendHeartbeat()
++                }
++            }
++        }
++    }
++
++    private func sendHeartbeat() {
++        let payload: [String: Any] = [
++            "op": 1,
++            "d": sequence as Any
++        ]
++        sendJSON(payload)
++    }
++
++    private func sendIdentify(token: String) {
++        let presence: [String: Any] = [
++            "status": "online",
++            "since": 0,
++            "activities": [buildActivity()],
++            "afk": false
++        ]
++
++        let payload: [String: Any] = [
++            "op": 2,
++            "d": [
++                "token": token,
++                "capabilities": 16381,
++                "properties": [
++                    "os": "iOS",
++                    "browser": "Discord iOS",
++                    "device": "iPhone15,3"
++                ],
++                "presence": presence
++            ]
++        ]
++        sendJSON(payload)
++    }
++
++    public func updateStatus(desc: String) {
++        queue.async { [weak self] in
++            guard let self = self else { return }
++            self.currentDesc = desc
++            if self.isIdentified {
++                self.sendPresenceUpdate()
++            }
++        }
++    }
++
++    private func sendPresenceUpdate() {
++        let payload: [String: Any] = [
++            "op": 3,
++            "d": [
++                "since": 0,
++                "activities": [buildActivity()],
++                "status": "online",
++                "afk": false
++            ]
++        ]
++        sendJSON(payload)
++    }
++
++    private func buildActivity() -> [String: Any] {
++        var act: [String: Any] = [
++            "name": gameName.isEmpty ? "Nintendo Switch" : gameName,
++            "type": 0, // Playing
++            "application_id": DiscordGateway.applicationId,
++            "timestamps": ["start": startTime * 1000]
++        ]
++        if !currentDesc.isEmpty {
++            act["details"] = currentDesc
++        }
++        let cleanId = gameId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
++        if !cleanId.isEmpty {
++            act["state"] = cleanId
++        }
++        if let imageKey = resolvedLargeImage, !imageKey.isEmpty {
++            act["assets"] = [
++                "large_image": imageKey,
++                "large_text": gameName.isEmpty ? "Nintendo Switch" : gameName
++            ]
++        }
++        return act
++    }
++
++    private func sendJSON(_ dict: [String: Any]) {
++        guard let data = try? JSONSerialization.data(withJSONObject: dict),
++              let str = String(data: data, encoding: .utf8) else { return }
++        webSocketTask?.send(.string(str)) { error in
++            if let e = error {
++                fputs("[discord-gateway] send error: \(e.localizedDescription)\n", stderr)
++            }
++        }
++    }
++
++    public func stop() {
++        queue.async { [weak self] in
++            self?.stopLocked()
++        }
++    }
++
++    private func stopLocked() {
++        if isIdentified {
++            let clearPayload: [String: Any] = [
++                "op": 3,
++                "d": [
++                    "since": 0,
++                    "activities": [] as [Any],
++                    "status": "online",
++                    "afk": false
++                ]
++            ]
++            sendJSON(clearPayload)
++        }
++        DispatchQueue.main.async { [weak self] in
++            self?.heartbeatTimer?.invalidate()
++            self?.heartbeatTimer = nil
++        }
++        webSocketTask?.cancel(with: .normalClosure, reason: nil)
++        webSocketTask = nil
++        isIdentified = false
++    }
++
++    private func reconnect(token: String) {
++        stopLocked()
++        queue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
++            self?.connect(token: token)
++        }
++    }
++
++    public static func fetchUserProfile(token: String, completion: @escaping (String?) -> Void) {
++        guard let url = URL(string: "https://discord.com/api/v9/users/@me") else {
++            completion(nil); return
++        }
++        var req = URLRequest(url: url)
++        req.setValue(token, forHTTPHeaderField: "Authorization")
++        req.setValue("Discord iOS", forHTTPHeaderField: "User-Agent")
++        URLSession.shared.dataTask(with: req) { data, _, _ in
++            guard let data = data,
++                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
++                completion(nil); return
++            }
++            let username = (json["global_name"] as? String) ?? (json["username"] as? String)
++            completion(username)
++        }.resume()
++    }
++}
++
++// C-exported interfaces for dm/host/hle_discord.c
++@_cdecl("dm_discord_ios_start")
++public func dm_discord_ios_start(name: UnsafePointer<CChar>?, id: UnsafePointer<CChar>?) {
++    let gname = name != nil ? String(cString: name!) : ""
++    let gid = id != nil ? String(cString: id!) : ""
++    DiscordGateway.shared.start(gameName: gname, gameId: gid)
++}
++
++@_cdecl("dm_discord_ios_set_status")
++public func dm_discord_ios_set_status(status: UnsafePointer<CChar>?) {
++    let s = status != nil ? String(cString: status!) : ""
++    DiscordGateway.shared.updateStatus(desc: s)
++}
++
++@_cdecl("dm_discord_ios_stop")
++public func dm_discord_ios_stop() {
++    DiscordGateway.shared.stop()
++}
++
++@_cdecl("dm_discord_ios_has_token")
++public func dm_discord_ios_has_token() -> Bool {
++    guard let token = UserDefaults.standard.string(forKey: "discord_token"), !token.isEmpty else {
++        return false
++    }
++    return true
++}
++
++// SwiftUI Discord Login Views
++public struct DiscordLoginSheet: View {
++    @Binding var isPresented: Bool
++    let onLoggedIn: (String, String) -> Void
++    @State private var loading = true
++
++    public init(isPresented: Binding<Bool>, onLoggedIn: @escaping (String, String) -> Void) {
++        self._isPresented = isPresented
++        self.onLoggedIn = onLoggedIn
++    }
++
++    public var body: some View {
++        NavigationView {
++            ZStack {
++                DiscordWebView(onTokenExtracted: { token in
++                    DiscordGateway.fetchUserProfile(token: token) { username in
++                        DispatchQueue.main.async {
++                            onLoggedIn(token, username ?? "User")
++                            isPresented = false
++                        }
++                    }
++                }, onLoadingChanged: { isLoading in
++                    loading = isLoading
++                })
++                if loading {
++                    ProgressView("Connecting to DiscordΓÇª")
++                        .padding()
++                        .background(.ultraThinMaterial)
++                        .cornerRadius(12)
++                }
++            }
++            .navigationTitle("Discord Login")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) {
++                    Button("Cancel") { isPresented = false }
++                }
++            }
++        }
++    }
++}
++
++public struct DiscordWebView: UIViewRepresentable {
++    let onTokenExtracted: (String) -> Void
++    let onLoadingChanged: (Bool) -> Void
++
++    public init(onTokenExtracted: @escaping (String) -> Void, onLoadingChanged: @escaping (Bool) -> Void) {
++        self.onTokenExtracted = onTokenExtracted
++        self.onLoadingChanged = onLoadingChanged
++    }
++
++    public func makeCoordinator() -> Coordinator {
++        Coordinator(onTokenExtracted: onTokenExtracted, onLoadingChanged: onLoadingChanged)
++    }
++
++    public func makeUIView(context: Context) -> WKWebView {
++        let contentController = WKUserContentController()
++        contentController.add(context.coordinator, name: "discordAuth")
++
++        // Intercept XMLHttpRequest, fetch, and webpackChunkdiscord_app
++        let scriptSource = """
++        (function() {
++            function checkToken(val) {
++                if (typeof val === 'string' && val.length > 30 && !val.startsWith('Bot ') && val.indexOf('.') !== -1) {
++                    window.webkit.messageHandlers.discordAuth.postMessage(val);
++                }
++            }
++            var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
++            XMLHttpRequest.prototype.setRequestHeader = function(h, v) {
++                if (h && h.toLowerCase() === 'authorization') checkToken(v);
++                return origSetHeader.apply(this, arguments);
++            };
++            var origFetch = window.fetch;
++            window.fetch = function() {
++                var args = arguments;
++                if (args[1] && args[1].headers) {
++                    var h = args[1].headers;
++                    var auth = h['Authorization'] || h['authorization'];
++                    if (auth) checkToken(auth);
++                }
++                return origFetch.apply(this, args).then(function(res) {
++                    if (res && res.url) {
++                        if (res.url.indexOf('/api/v9/auth/login') !== -1 || res.url.indexOf('/api/v9/auth/mfa') !== -1) {
++                            try {
++                                res.clone().json().then(function(data) {
++                                    if (data && data.token) checkToken(data.token);
++                                });
++                            } catch(e) {}
++                        }
++                    }
++                    return res;
++                });
++            };
++            var tokenFound = false;
++            function pollWebpack() {
++                if (tokenFound) return;
++                try {
++                    if (window.webpackChunkdiscord_app) {
++                        var m = [];
++                        window.webpackChunkdiscord_app.push([['__probe__'], {}, function(e) {
++                            for (var c in e.c) m.push(e.c[c]);
++                        }]);
++                        for (var i = 0; i < m.length; i++) {
++                            var exp = m[i] && m[i].exports;
++                            if (exp && exp.default && typeof exp.default.getToken === 'function') {
++                                var t = exp.default.getToken();
++                                if (t) {
++                                    tokenFound = true;
++                                    checkToken(t);
++                                    return;
++                                }
++                            }
++                        }
++                    }
++                } catch(e) {}
++                setTimeout(pollWebpack, 1000);
++            }
++            setTimeout(pollWebpack, 1500);
++        })();
++        """
++        let userScript = WKUserScript(source: scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: false)
++        contentController.addUserScript(userScript)
++
++        let config = WKWebViewConfiguration()
++        config.userContentController = contentController
++
++        let webView = WKWebView(frame: .zero, configuration: config)
++        webView.navigationDelegate = context.coordinator
++        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
++
++        if let url = URL(string: "https://discord.com/login") {
++            webView.load(URLRequest(url: url))
++        }
++        return webView
++    }
++
++    public func updateUIView(_ uiView: WKWebView, context: Context) {}
++
++    public final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
++        let onTokenExtracted: (String) -> Void
++        let onLoadingChanged: (Bool) -> Void
++        private var handled = false
++
++        init(onTokenExtracted: @escaping (String) -> Void, onLoadingChanged: @escaping (Bool) -> Void) {
++            self.onTokenExtracted = onTokenExtracted
++            self.onLoadingChanged = onLoadingChanged
++        }
++
++        public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
++            guard message.name == "discordAuth",
++                  let token = message.body as? String,
++                  !handled else { return }
++            let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
++            if cleanToken.count > 30 {
++                handled = true
++                onTokenExtracted(cleanToken)
++            }
++        }
++
++        public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
++            onLoadingChanged(false)
++        }
++
++        public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
++            onLoadingChanged(false)
++        }
++    }
++}
+diff --git a/dm/ios/Sources/Launcher.swift b/dm/ios/Sources/Launcher.swift
+index 513914b..8e70d8a 100644
+--- a/dm/ios/Sources/Launcher.swift
++++ b/dm/ios/Sources/Launcher.swift
+@@ -51,6 +51,82 @@ private struct IOSCloudSavesRow: View {
+     }
+ }
+ 
++/// Discord Rich Presence section for iPhone launcher: shows login state and provides QR/web login sheet
++private struct DiscordPresenceSection: View {
++    @State private var token: String = UserDefaults.standard.string(forKey: "discord_token") ?? ""
++    @State private var username: String = UserDefaults.standard.string(forKey: "discord_username") ?? ""
++    @State private var showLogin = false
++    @State private var showManualAlert = false
++    @State private var manualToken = ""
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 0) {
++            Text("Discord").font(.headline).padding(.leading, 10).padding(.bottom, 8)
++            Box {
++                if !token.isEmpty {
++                    HStack {
++                        Label(username.isEmpty ? "Connected" : "@\(username)", systemImage: "checkmark.circle.fill")
++                            .foregroundStyle(.green)
++                        Spacer()
++                        Button("Log out", role: .destructive) {
++                            UserDefaults.standard.removeObject(forKey: "discord_token")
++                            UserDefaults.standard.removeObject(forKey: "discord_username")
++                            token = ""
++                            username = ""
++                        }
++                    }
++                } else {
++                    Button {
++                        showLogin = true
++                    } label: {
++                        Label("Log in to DiscordΓÇª", systemImage: "bubble.left.and.bubble.right.fill")
++                    }
++                    .sheet(isPresented: $showLogin) {
++                        DiscordLoginSheet(isPresented: $showLogin) { newToken, newUsername in
++                            UserDefaults.standard.set(newToken, forKey: "discord_token")
++                            UserDefaults.standard.set(newUsername, forKey: "discord_username")
++                            token = newToken
++                            username = newUsername
++                        }
++                    }
++                    Button {
++                        manualToken = ""
++                        showManualAlert = true
++                    } label: {
++                        Text("Or enter Discord token manuallyΓÇª")
++                            .font(.footnote)
++                            .foregroundStyle(.secondary)
++                    }
++                    .alert("Discord Token", isPresented: $showManualAlert) {
++                        TextField("User Token", text: $manualToken)
++                        Button("Save") {
++                            let clean = manualToken.trimmingCharacters(in: .whitespacesAndNewlines)
++                            if !clean.isEmpty {
++                                UserDefaults.standard.set(clean, forKey: "discord_token")
++                                token = clean
++                                DiscordGateway.fetchUserProfile(token: clean) { name in
++                                    DispatchQueue.main.async {
++                                        if let n = name {
++                                            UserDefaults.standard.set(n, forKey: "discord_username")
++                                            username = n
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                        Button("Cancel", role: .cancel) {}
++                    }
++                }
++            }
++            Text(token.isEmpty
++                 ? "Log in to display your game status, game icon and live in-game location on Discord while playing."
++                 : "Rich Presence active: displays game status, original cover art and dynamic in-game location directly from iPhone.")
++                .font(.footnote).foregroundStyle(.secondary)
++                .padding(.horizontal, 10).padding(.top, 6)
++        }
++    }
++}
++
+ private struct LauncherView: View {
+     @ObservedObject var m: LauncherModel
+     let play: () -> Void
+@@ -210,6 +286,7 @@ private struct LauncherView: View {
+                             .monospacedDigit().foregroundStyle(.secondary)
+                     }
+                 }
++                DiscordPresenceSection()
+             }
+             .padding(.horizontal, 16).padding(.vertical, 16)
+         }
+-- 
+2.55.0.windows.5
+

@@ -29,6 +29,7 @@
 //   * rows are grouped into sections, in the order they first appear.
 #import <UIKit/UIKit.h>
 #import <os/proc.h>
+#import "DiscordGateway.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,13 +291,14 @@ static UILabel *nspb_value(NSString *text) {
 
 @implementation NspbSettingsVC
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return (NSInteger)self.m.sections.count + 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return (NSInteger)self.m.sections.count + 3; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
     if (sec < (NSInteger)self.m.sections.count) {
         return (NSInteger)[self rowsInSection:sec].count;
     }
-    return 1;   // reset row, then the memory row
+    if (sec < (NSInteger)self.m.sections.count + 2) return 1;   // reset row, then the memory row
+    return 2;   // Discord: status/login + logout/manual token
 }
 
 - (NSArray<NspbSetting *> *)rowsInSection:(NSInteger)sec {
@@ -309,6 +311,7 @@ static UILabel *nspb_value(NSString *text) {
 
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)sec {
     if (sec < (NSInteger)self.m.sections.count) return self.m.sections[(NSUInteger)sec];
+    if (sec == (NSInteger)self.m.sections.count + 2) return @"Discord";
     return nil;
 }
 
@@ -324,6 +327,12 @@ static UILabel *nspb_value(NSString *text) {
     }
     if (sec == (NSInteger)self.m.sections.count)
         return @"Brings back all settings this game was tested with.";
+    if (sec == (NSInteger)self.m.sections.count + 2) {
+        NSString *token = [NSUserDefaults.standardUserDefaults stringForKey:@"discord_token"] ?: @"";
+        return token.length
+            ? @"Rich Presence active: displays game status, original cover art and dynamic in-game location directly from iPhone."
+            : @"Log in to display your game status, game icon and live in-game location on Discord while playing.";
+    }
     return nil;
 }
 
@@ -344,17 +353,42 @@ static UILabel *nspb_value(NSString *text) {
                                                 : UITableViewCellSelectionStyleNone;
             return c;
         }
-        UILabel *l = nspb_body(@"Memory available");   // the same live figure as Launcher.swift
-        self.memory = nspb_value([NSByteCountFormatter
-                                  stringFromByteCount:(long long)os_proc_available_memory()
-                                  countStyle:NSByteCountFormatterCountStyleMemory]);
-        [v addSubview:l]; [v addSubview:self.memory];
-        [NSLayoutConstraint activateConstraints:@[
-            [l.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
-            [l.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [self.memory.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
-            [self.memory.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
-            [v.heightAnchor constraintGreaterThanOrEqualToConstant:52]]];
+        if (ip.section == (NSInteger)self.m.sections.count + 1) {
+            UILabel *l = nspb_body(@"Memory available");   // the same live figure as Launcher.swift
+            self.memory = nspb_value([NSByteCountFormatter
+                                      stringFromByteCount:(long long)os_proc_available_memory()
+                                      countStyle:NSByteCountFormatterCountStyleMemory]);
+            [v addSubview:l]; [v addSubview:self.memory];
+            [NSLayoutConstraint activateConstraints:@[
+                [l.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+                [l.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+                [self.memory.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+                [self.memory.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+                [v.heightAnchor constraintGreaterThanOrEqualToConstant:52]]];
+            return c;
+        }
+        NSString *token = [NSUserDefaults.standardUserDefaults stringForKey:@"discord_token"] ?: @"";
+        NSString *username = [NSUserDefaults.standardUserDefaults stringForKey:@"discord_username"] ?: @"";
+        if (token.length) {
+            if (ip.row == 0) {
+                c.textLabel.text = username.length ? [@"@" stringByAppendingString:username] : @"Connected";
+                c.textLabel.textColor = UIColor.systemGreenColor;
+                c.selectionStyle = UITableViewCellSelectionStyleNone;
+            } else {
+                c.textLabel.text = @"Log out";
+                c.textLabel.textColor = UIColor.systemRedColor;
+                c.selectionStyle = UITableViewCellSelectionStyleDefault;
+            }
+        } else if (ip.row == 0) {
+            c.textLabel.text = @"Log in to Discord...";
+            c.textLabel.textColor = UIColor.linkColor;
+            c.selectionStyle = UITableViewCellSelectionStyleDefault;
+        } else {
+            c.textLabel.text = @"Or enter Discord token manually...";
+            c.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+            c.textLabel.textColor = UIColor.secondaryLabelColor;
+            c.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
         return c;
     }
 
@@ -492,9 +526,58 @@ static UILabel *nspb_value(NSString *text) {
     [self.tableView reloadData];
 }
 
+- (void)promptDiscordToken {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Discord Token"
+                                                                 message:nil
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"User Token";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak NspbSettingsVC *w = self;
+    __weak UIAlertController *weakAc = ac;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *__unused act) {
+        NspbSettingsVC *me = w;
+        if (!me) return;
+        NSString *clean = [weakAc.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!clean.length) return;
+        [NSUserDefaults.standardUserDefaults setObject:clean forKey:@"discord_token"];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"discord_username"];
+        [me.tableView reloadData];
+        nspb_discord_fetch_username(clean, ^(NSString *username) {
+            NspbSettingsVC *m2 = w;
+            if (!m2 || !username.length) return;
+            [NSUserDefaults.standardUserDefaults setObject:username forKey:@"discord_username"];
+            [m2.tableView reloadData];
+        });
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
-    if (ip.section != (NSInteger)self.m.sections.count) return;
+    NSInteger base = (NSInteger)self.m.sections.count;
+    if (ip.section == base + 2) {
+        NSString *token = [NSUserDefaults.standardUserDefaults stringForKey:@"discord_token"] ?: @"";
+        if (token.length) {
+            if (ip.row == 1) {
+                [NSUserDefaults.standardUserDefaults removeObjectForKey:@"discord_token"];
+                [NSUserDefaults.standardUserDefaults removeObjectForKey:@"discord_username"];
+                [tv reloadData];
+            }
+        } else if (ip.row == 0) {
+            __weak NspbSettingsVC *w = self;
+            nspb_discord_present_login(self, ^{ [w.tableView reloadData]; });
+        } else if (ip.row == 1) {
+            [self promptDiscordToken];
+        }
+        return;
+    }
+    if (ip.section != base) return;
     if (![self.m changed]) return;
     [self.m reset];
     [tv reloadData];

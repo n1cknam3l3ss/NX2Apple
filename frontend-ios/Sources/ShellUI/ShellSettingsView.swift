@@ -89,6 +89,7 @@ struct ShellSettingsView: View {
     @State private var confirmingClearData = false
     @State private var confirmingClearCloud = false
     @State private var confirmingRemoveCert = false
+    @State private var discordLoginPresented = false
     @FocusState private var certPasswordFocused: Bool
 
     var body: some View {
@@ -254,6 +255,10 @@ struct ShellSettingsView: View {
                     Text(ShellStrings.text("Allow other apps to keep playing audio alongside games."))
                 }
 
+                DiscordSettingsSection { presented in
+                    discordLoginPresented = presented
+                }
+
                 Section {
                     Toggle(isOn: Binding(get: { store.performanceHUD == true }, set: { store.storePerformanceHUD($0); revision += 1 })) {
                         Label(ShellStrings.text("Performance overlay"), systemImage: "speedometer")
@@ -379,7 +384,7 @@ struct ShellSettingsView: View {
         .tint(ShellPalette.cream)
         .preferredColorScheme(.dark)
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in revision += 1 }
-        .onChange(of: certPromptPresented || certImportError != nil || confirmingClearData || confirmingClearCloud || confirmingRemoveCert) { _, presented in
+        .onChange(of: certPromptPresented || certImportError != nil || confirmingClearData || confirmingClearCloud || confirmingRemoveCert || discordLoginPresented) { _, presented in
             onModalPresentedChange?(presented)
         }
         .onDisappear {

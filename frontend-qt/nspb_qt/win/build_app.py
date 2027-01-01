@@ -1585,6 +1585,7 @@ def main(argv: list[str] | None = None) -> int:
             repo / 'dm/ios/Sources/DataBookmark.m',
             HERE / 'ios/Launcher.m',
             HERE / 'ios/CheatScanner.m',
+            HERE / 'ios/DiscordGateway.m',
             es,
         ]
         for p in shell_ios_files:
@@ -1617,6 +1618,7 @@ def main(argv: list[str] | None = None) -> int:
                     repo / 'dm/ios/framework',
                     HERE / 'ios/Launcher.m',
                     HERE / 'ios/CheatScanner.m',
+                    HERE / 'ios/DiscordGateway.m',
                 )
                 if p.exists()
             ]
@@ -1637,6 +1639,7 @@ def main(argv: list[str] | None = None) -> int:
         files += [p.resolve() for p in ios_sources]
         files.append((HERE / 'ios/Launcher.m').resolve())
         files.append((HERE / 'ios/CheatScanner.m').resolve())
+        files.append((HERE / 'ios/DiscordGateway.m').resolve())
         files.append(es.resolve())
         win_ios_inc = (HERE / 'ios').resolve()
         if win_ios_inc not in incs:
